@@ -103,6 +103,7 @@ nav button.ping::after { content: ''; display: inline-block; width: 6px; height:
 #bgText { font-family: ui-monospace, SFMono-Regular, Menlo, monospace; font-size: 12px; }
 .actions { display: flex; flex-wrap: wrap; align-items: center; gap: 10px; margin-bottom: 10px; }
 .check { display: inline-flex; align-items: center; gap: 4px; }
+.check input { width: auto; }
 textarea, input, select {
   width: 100%;
   font: inherit;
