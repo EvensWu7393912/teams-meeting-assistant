@@ -6,6 +6,7 @@ export async function callClaude({
   apiKey,
   model,
   baseUrl = 'https://api.anthropic.com',
+  background,
   system,
   prompt,
   maxTokens = 8000,
@@ -19,11 +20,16 @@ export async function callClaude({
     model,
     max_tokens: maxTokens,
     stream: true,
-    system,
+    // 背景资料每次都一样，单独放最前面并在它后面打缓存标记；后面的任务说明和字幕每次不同，不进缓存。
+    // 标记要打在最后一段不变的内容上，打在整个请求上的话永远命中不了。
+    system: background
+      ? [
+          { type: 'text', text: background, cache_control: { type: 'ephemeral' } },
+          { type: 'text', text: system },
+        ]
+      : system,
     messages: [{ role: 'user', content: prompt }],
     output_config: { effort },
-    // 系统提示里有不变的背景资料，实时翻译又很频繁，开缓存省钱提速
-    cache_control: { type: 'ephemeral' },
   };
   const headers = {
     'content-type': 'application/json',

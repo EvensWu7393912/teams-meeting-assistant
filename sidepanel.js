@@ -1,4 +1,8 @@
-import { callLLM, PROVIDERS, providerOf, needsKey, listModels } from './llm.js';
+import { callLLM, PROVIDERS, providerOf, needsKey, listModels, transcriptLimit } from './llm.js';
+import { pendingSentences, applyTranslations, createAskQueue } from './captions.js';
+import { completeText, meetingMaterial } from './minutes.js';
+import { newMeeting, createMeetingStore } from './meetings.js';
+import { listRecordings, readChunks, removeRecording, lockName } from './recstore.js';
 import {
   getFolder,
   pickFolder,
@@ -302,13 +306,13 @@ function aiReady() {
 
 function claude(opts) {
   const bg = backgroundText();
-  const system = bg
-    ? `${opts.system}\n\n以下是用户提供的背景资料，可能包括人名岗位、术语，以及会前准备的事实、数据、进度、口径和立场。` +
+  const background = bg
+    ? `以下是用户提供的背景资料，可能包括人名岗位、术语，以及会前准备的事实、数据、进度、口径和立场。` +
       '字幕是语音识别的，人名和术语常被听错，据此纠正拼写、统一译名；提到人时可注明岗位。' +
       '给用户建议回答时，优先用资料里的具体事实和数据作答，口径和立场与资料保持一致；资料和字幕里都没有的不要编，留占位符让用户填。' +
       `\n<背景资料>\n${bg}\n</背景资料>`
-    : opts.system;
-  return callLLM(settings, { ...opts, system });
+    : '';
+  return callLLM(settings, { ...opts, background });
 }
 
 // ---------- 状态栏 ----------
@@ -333,12 +337,45 @@ document.querySelectorAll('nav button').forEach((b) =>
 );
 
 // ---------- 字幕 ----------
-// line: { id, speaker, text, ts, updatedAt, firstAt, tr, trFor }
-let lines = [];
+// line: { id, speaker, text, ts, updatedAt, firstAt, tr, trFor, segs }
+// meeting 是侧栏正在显示的这场会，lines 和 byId 跟着它走。换场时整个换掉，旧的那场照样在生成纪要。
+const store = createMeetingStore(chrome.storage.local);
+let meeting = newMeeting();
+let lines = meeting.lines;
 const byId = new Map();
+const endedIds = new Set(); // 已经结束的会里的字幕，晚到的更新不算新会
+const exportingMeetings = new Set();
+const noteCache = new WeakMap(); // 每场会的分段笔记
+
+function showMeeting(m) {
+  meeting = m;
+  lines = m.lines;
+  byId.clear();
+  lines.forEach((l) => byId.set(l.id, l));
+  asks.clear();
+  $('summaryOut').innerHTML = md(m.summary || '');
+  $('replyOut').innerHTML = '';
+  renderAll();
+  store.setCurrent(m.id);
+}
+
+// 上一场已经结束、现在又有新会：换一份新记录
+function ensureOpenMeeting() {
+  if (meeting.ended) showMeeting(newMeeting());
+}
+
+const STALE_MS = 15 * 60000;
+let restoredAt = 0;
 
 function upsertCaption(m) {
   let l = byId.get(m.id);
+  if (!l) {
+    if (endedIds.has(m.id)) return;
+    // 侧栏关着的时候上一场已经开完了，恢复出来的旧字幕不能和这场混在一起
+    if (restoredAt && lines.length && m.ts - lines.at(-1).ts > STALE_MS) finishMeeting();
+    restoredAt = 0;
+    ensureOpenMeeting();
+  }
   const now = Date.now();
   if (!l) {
     l = { id: m.id, speaker: m.speaker, text: m.text, ts: m.ts, firstAt: now, updatedAt: now, tr: '', trFor: '' };
@@ -349,12 +386,14 @@ function upsertCaption(m) {
     if (m.speaker) l.speaker = m.speaker;
     l.updatedAt = now;
   }
+  if (!meeting.ended) meeting.saved = false; // 存过之后又有人说话，要再存
   renderLine(l);
   saveSoon();
 }
 
 const linesEl = $('lines');
 function renderLine(l) {
+  if (byId.get(l.id) !== l) return; // 上一场的，不在屏幕上了
   const nearBottom = linesEl.parentElement.scrollHeight - linesEl.parentElement.scrollTop - linesEl.parentElement.clientHeight < 80;
   let el = document.getElementById('L' + l.id);
   if (!el) {
@@ -387,31 +426,45 @@ function renderAll() {
 // 存到本机，侧栏关掉再开不丢
 let saveTimer = null;
 function saveSoon() {
-  clearTimeout(saveTimer);
-  saveTimer = setTimeout(() => chrome.storage.local.set({ transcript: lines.slice(-3000) }), 1000);
+  if (saveTimer) return; // 一直有人说话时也要每隔一会儿存一次
+  saveTimer = setTimeout(() => {
+    saveTimer = null;
+    store.save(meeting).catch((e) => setStatus('字幕没存到本机：' + e.message, true));
+  }, 2000);
 }
 
 // ---------- 实时翻译 ----------
-// 字幕会一个词一个词地涨，等它停 1.2 秒再翻；一直在涨超过 6 秒也先翻一版。
+// 字幕会一个词一个词地涨。按句切开，说完的句子翻一次就不再翻；没说完的等它停 1.2 秒。
 let translating = false;
 async function translateTick() {
   if (translating || !settings.translateOn || !aiReady()) return;
   const now = Date.now();
-  const due = lines.filter(
-    (l) => l.trFor !== l.text && (now - l.updatedAt > 1200 || now - l.firstAt > 6000)
-  );
-  if (!due.length) return;
-  const batch = due.slice(0, 10);
-  const firstIdx = lines.indexOf(batch[0]);
-  const context = lines.slice(Math.max(0, firstIdx - 6), firstIdx);
+  const all = [...[...exportingMeetings].filter((m) => m !== meeting).flatMap((m) => m.lines), ...lines];
+  const batch = [];
+  for (const l of all) {
+    if (l.trFor === l.text) continue;
+    const settled = now - l.updatedAt > 1200;
+    const todo = pendingSentences(l, settled);
+    if (!todo.length && settled) {
+      applyTranslations(l, {}); // 识别改回了翻过的句子，直接用现成的译文
+      renderLine(l);
+    }
+    for (const text of todo) if (batch.length < 10) batch.push({ l, text });
+  }
+  if (!batch.length) return;
+  const first = batch[0];
+  const list = lines.includes(first.l) ? lines : all;
+  const firstIdx = list.indexOf(first.l);
+  const context = list.slice(Math.max(0, firstIdx - 6), firstIdx).map((l) => `${l.speaker || '某人'}: ${l.text}`);
+  const said = first.l.text.slice(0, Math.max(0, first.l.text.indexOf(first.text))).trim();
+  if (said) context.push(`${first.l.speaker || '某人'}: ${said}`);
 
   translating = true;
-  const snapshot = batch.map((l) => l.text);
   try {
     const prompt = [
-      context.length ? '前文（仅供理解，不要翻译）：\n' + context.map((l) => `${l.speaker || '某人'}: ${l.text}`).join('\n') + '\n' : '',
+      context.length ? '前文（仅供理解，不要翻译）：\n' + context.join('\n').slice(-1500) + '\n' : '',
       '需要翻译的字幕：',
-      ...batch.map((l, i) => `[${i + 1}] ${l.speaker || '某人'}: ${l.text}`),
+      ...batch.map((b, i) => `[${i + 1}] ${b.l.speaker || '某人'}: ${b.text}`),
     ].join('\n');
     const { text } = await claude({
       system:
@@ -426,16 +479,15 @@ async function translateTick() {
       const m = row.match(/^\s*\[(\d+)\]\s*(.*)$/);
       if (m) map.set(Number(m[1]), m[2].trim());
     }
-    batch.forEach((l, i) => {
-      const t = map.get(i + 1);
-      if (t !== undefined) {
-        l.tr = t;
-        l.trFor = snapshot[i];
-      } else {
-        l.trFor = snapshot[i]; // 模型漏了这条就别反复重试
-      }
-      renderLine(l);
+    const byLine = new Map();
+    batch.forEach((b, i) => {
+      if (!byLine.has(b.l)) byLine.set(b.l, {});
+      byLine.get(b.l)[b.text] = map.get(i + 1) ?? ''; // 模型漏了这条就别反复重试
     });
+    for (const [l, translated] of byLine) {
+      applyTranslations(l, translated);
+      renderLine(l);
+    }
     saveSoon();
     if (captionsVisible) captionHint();
   } catch (e) {
@@ -489,9 +541,11 @@ async function streamInto(el, btn, opts) {
   el.classList.remove('muted');
   el.innerHTML = '<p class="muted">思考中…</p>';
   try {
-    const { text } = await claude({ ...opts, onText: (t) => (el.innerHTML = md(t)) });
-    el.innerHTML = md(text);
-    return text;
+    const o = typeof opts === 'function' ? await opts((t) => (el.innerHTML = `<p class="muted">${esc(t)}</p>`)) : opts;
+    const { text, complete } = await completeText(claude, { ...o, onText: (t) => (el.innerHTML = md(t)) });
+    const full = complete ? text : `${text}\n\n${INCOMPLETE}`;
+    el.innerHTML = md(full);
+    return full;
   } catch (e) {
     el.innerHTML = `<p class="muted">出错了：${esc(e.message)}</p>`;
   } finally {
@@ -500,19 +554,36 @@ async function streamInto(el, btn, opts) {
 }
 
 // ---------- 总结 ----------
-let lastSummary = '';
+const INCOMPLETE = '（内容太长，模型没能写完，后面可能有遗漏。可以换个输出更长的模型再试。）';
+
+// 总结和纪要共用：太长的会先分段记笔记
+function materialOf(m, onProgress) {
+  if (!noteCache.has(m)) noteCache.set(m, new Map());
+  return meetingMaterial(claude, {
+    rows: transcriptText(m.lines).split('\n'),
+    limit: transcriptLimit(settings),
+    lang: settings.targetLang,
+    cache: noteCache.get(m),
+    onProgress,
+  });
+}
+
 async function summarize() {
   if (!lines.length) return setStatus('还没有字幕可以总结', true);
-  const text = await streamInto($('summaryOut'), $('summaryBtn'), {
-    system:
-      `你是会议记录员。根据会议实时字幕（语音识别生成，可能有错词）用${settings.targetLang}写总结。` +
-      '按这几个小标题输出，没有内容的小标题省略：## 主题、## 要点、## 已做的决定、## 待办（谁做什么、何时）、## 还没定的问题。' +
-      '只写字幕里有依据的内容，不要编。简洁，每条一行。',
-    prompt: `会议字幕：\n${transcriptText()}`,
-    maxTokens: 8000,
-    effort: 'medium',
+  const m = meeting;
+  const text = await streamInto($('summaryOut'), $('summaryBtn'), async (progress) => {
+    const material = await materialOf(m, (i, n) => progress(`会比较长，正在整理第 ${i} / ${n} 段…`));
+    return {
+      system:
+        `你是会议记录员。根据会议实时字幕（语音识别生成，可能有错词）用${settings.targetLang}写总结。` +
+        '按这几个小标题输出，没有内容的小标题省略：## 主题、## 要点、## 已做的决定、## 待办（谁做什么、何时）、## 还没定的问题。' +
+        '只写字幕里有依据的内容，不要编。简洁，每条一行。',
+      prompt: `${material.label}：\n${material.text}`,
+      maxTokens: 8000,
+      effort: 'medium',
+    };
   });
-  if (text) lastSummary = text;
+  if (text) m.summary = text;
 }
 $('summaryBtn').addEventListener('click', summarize);
 
@@ -535,9 +606,7 @@ const myAliases = () =>
     .filter((s) => s.length >= 2);
 const isMe = (speaker) => !!speaker && myAliases().some((a) => speaker.toLowerCase().includes(a.toLowerCase()));
 const mentionsMe = (text) => myAliases().some((a) => text.toLowerCase().includes(a.toLowerCase()));
-// 粗筛：像不像在提问 / 请人回应。真正要不要回答由模型判断。
-const ASK_RE =
-  /[?？]|\b(can|could|would|will|do|did|are|have) you\b|\bplease\b|\bwhat do you\b|\bany (updates?|comments?|questions?|feedback)\b|\byour (view|thoughts|opinion|side|team)\b|\bhow about\b|你们?|您|请|能不能|可不可以|怎么看|有没有/i;
+const asks = createAskQueue();
 
 function saveMe() {
   chrome.storage.local.set({ me });
@@ -554,7 +623,7 @@ $('autoReply').addEventListener('change', () => {
   me.autoReply = $('autoReply').checked;
   if (me.autoReply && !myAliases().length) setStatus('先填「我在 Teams 里的名字」，才能分清谁在问你', true);
   // 打开时之前的字幕不再回头处理，只看之后的
-  lines.forEach((l) => (l.askChecked = true));
+  lines.forEach((l) => asks.skip(l));
   saveMe();
 });
 $('pickSpeaker').addEventListener('focus', () => {
@@ -598,7 +667,7 @@ function replyPrompt(recent, extra) {
   return (
     (settings.profile ? `我的身份背景：${settings.profile}\n\n` : '') +
     (me.stance.trim() ? `我在这场会上的立场 / 目标：${me.stance.trim()}\n\n` : '') +
-    (lastSummary ? `会议目前的总结：\n${lastSummary}\n\n` : '') +
+    (meeting.summary ? `会议目前的总结：\n${meeting.summary}\n\n` : '') +
     `最近的对话：\n${transcriptText(recent)}` +
     (extra ? `\n\n${extra}` : '')
   );
@@ -618,30 +687,25 @@ $('replyBtn').addEventListener('click', () => {
 // ---------- 有人问我时自动生成 ----------
 let autoBusy = false;
 async function autoReplyTick() {
-  if (autoBusy || !me.autoReply || !myAliases().length || !aiReady()) return;
+  if (!me.autoReply || !myAliases().length || !aiReady()) return;
+  asks.scan(lines, Date.now(), { isMe, mentionsMe }); // 模型忙的时候也照样登记
+  if (autoBusy) return;
   const now = Date.now();
-  // 只看最近几句、已经说完（停了 1.5 秒）、还没判断过的
-  const recentIdx = Math.max(0, lines.length - 4);
-  let target = null;
-  for (let i = recentIdx; i < lines.length; i++) {
-    const l = lines[i];
-    if (l.askChecked === true || now - l.updatedAt < 1500) continue;
-    l.askChecked = true;
-    if (isMe(l.speaker)) continue;
-    if (mentionsMe(l.text) || ASK_RE.test(l.text)) target = l;
-  }
-  for (let i = 0; i < recentIdx; i++) lines[i].askChecked = true;
-  if (!target) return;
+  const item = asks.next(now);
+  if (!item) return;
+  const target = item.line;
+  const earlier = target.suggest || '';
 
   autoBusy = true;
-  const upto = lines.indexOf(target) + 1;
+  // 排队等过的话，后面几句也带上，模型能看出用户是不是已经自己答了
+  const from = Math.max(0, lines.indexOf(target) - 29);
   let shown = false;
   try {
     const { text } = await claude({
       system: replySystem(true),
       prompt: replyPrompt(
-        lines.slice(Math.max(0, upto - 30), upto),
-        `最新这句话（${target.speaker || '某人'}说的）：${target.text}`
+        lines.slice(from),
+        `最新这句话（${target.speaker || '某人'}说的）：${item.text}`
       ),
       maxTokens: 3000,
       effort: 'low',
@@ -655,7 +719,7 @@ async function autoReplyTick() {
     });
     const s = text.trim();
     if (!s || s.startsWith('NO_REPLY')) {
-      target.suggest = '';
+      target.suggest = earlier; // 同一条字幕前面给过的建议还留着
       renderSuggest(target);
       return;
     }
@@ -668,6 +732,7 @@ async function autoReplyTick() {
     saveSoon();
   } catch (e) {
     if (shown) target.suggest += `\n\n（生成中断：${e.message}）`;
+    else if (item.mention) asks.retry(item); // 点了名的再试一次
     renderSuggest(target);
     setStatus('自动建议回复失败：' + e.message, true);
   } finally {
@@ -678,6 +743,7 @@ setInterval(autoReplyTick, 700);
 
 // 在「实时翻译」里那句话下面显示建议回复
 function renderSuggest(l) {
+  if (byId.get(l.id) !== l) return;
   const el = document.getElementById('L' + l.id);
   if (!el) return;
   let card = el.querySelector('.suggest');
@@ -756,6 +822,7 @@ $('recBtn').addEventListener('click', async () => {
     const r = await chrome.runtime.sendMessage({ type: 'rec-start', streamId, mic: settings.micOn });
     if (!r?.ok) throw new Error(r?.error || '未知错误');
     setRec(true, r.startedAt);
+    recMeeting = meeting;
     setStatus(r.note || '正在录音。请记得告知参会者。', !!r.note);
   } catch (e) {
     setStatus('录音失败：' + e.message, true);
@@ -765,42 +832,48 @@ $('recBtn').addEventListener('click', async () => {
 });
 
 // ---------- 会议纪要导出 ----------
-let meetingTitle = '';
 let teamsTabId = null;
 let inCall = false;
-let exporting = false;
+let exportQueue = Promise.resolve();
+let recMeeting = null; // 正在录音的那场会
 
 function cleanTitle(t) {
   // Teams 标签页标题形如「会议名 | Microsoft Teams」
   return safeName((t || '').replace(/\s*[|｜]\s*Microsoft Teams.*$/i, '').replace(/^\(\d+\)\s*/, ''));
 }
 
-async function buildMinutes() {
+async function fillTitle(m) {
+  if (m.title || teamsTabId == null) return;
+  m.title = cleanTitle((await chrome.tabs.get(teamsTabId).catch(() => null))?.title);
+}
+
+async function buildMinutes(m) {
+  const { lines } = m;
   await loadBgFile();
   const start = new Date(lines[0].ts);
   const end = new Date(lines[lines.length - 1].ts);
   const mins = Math.max(1, Math.round((end - start) / 60000));
   const speakers = [...new Set(lines.map((l) => l.speaker).filter(Boolean))];
-  if (!meetingTitle && teamsTabId != null) {
-    meetingTitle = cleanTitle((await chrome.tabs.get(teamsTabId).catch(() => null))?.title);
-  }
-  const title = meetingTitle || 'Teams 会议';
+  if (m === meeting) await fillTitle(m);
+  const title = m.title || 'Teams 会议';
 
   let minutes = '';
   if (aiReady()) {
     try {
-      const r = await claude({
+      const material = await materialOf(m, (i, n) => setStatus(`会比较长，正在整理第 ${i} / ${n} 段…`));
+      const r = await completeText(claude, {
         system:
           `你是会议记录员，根据 Teams 会议实时字幕（语音识别生成，可能有错词）用${settings.targetLang}写正式会议纪要。` +
           '按这几个二级标题输出，没有内容的省略：## 摘要（3-5 句）、## 讨论要点、## 决定、## 待办（谁 / 做什么 / 何时）、## 未决问题。' +
           '只写字幕里有依据的内容，不要编，人名保留原文。不要输出一级标题和会议基本信息。' +
           '最后加一节 ## 新出现的人员：列出背景资料里没有的发言人或被提到的人，每行「名字 — 从会上能看出的岗位或职责（看不出就写「待确认」）」，方便用户补进背景资料；都已经有就省略这一节。',
-        prompt: `会议：${title}\n参会发言人：${speakers.join('、') || '未知'}\n\n会议字幕：\n${transcriptText()}`,
+        prompt: `会议：${title}\n参会发言人：${speakers.join('、') || '未知'}\n\n${material.label}：\n${material.text}`,
         maxTokens: 16000,
         effort: 'medium',
       });
-      minutes = r.text.trim();
-      lastSummary = minutes;
+      minutes = r.text;
+      if (!r.complete || !material.complete) minutes += `\n\n${INCOMPLETE}`;
+      m.summary = minutes;
     } catch (e) {
       minutes = `（AI 纪要生成失败：${e.message}。下面的字幕原文已完整保存。）`;
     }
@@ -826,43 +899,49 @@ async function buildMinutes() {
   return { body, fileName: `${stamp}_${safeName(title) || '会议纪要'}.md` };
 }
 
-async function exportMinutes({ auto }) {
-  if (exporting) return;
-  if (!lines.length) return auto || setStatus('没有内容可导出', true);
-  exporting = true;
+// 一场一场排队存，上一场没存完又散会也不会漏
+function exportMinutes(m, opts) {
+  exportingMeetings.add(m);
+  exportQueue = exportQueue.then(() => runExport(m, opts));
+  return exportQueue;
+}
+
+async function runExport(m, { auto }) {
   $('exportBtn').disabled = true;
   try {
     setStatus(auto ? '会议结束了，正在生成会议纪要…' : '正在生成会议纪要…');
-    const { body, fileName } = await buildMinutes();
+    const count = m.lines.length;
+    const { body, fileName } = await buildMinutes(m);
     const r = await saveText(fileName, body, settings);
-    $('summaryOut').innerHTML = md(lastSummary || '');
+    if (m.ended || m.lines.length === count) m.saved = true;
+    await store.save(m);
+    if (m === meeting) $('summaryOut').innerHTML = md(m.summary || '');
     refreshFolderBanner();
-    setStatus(
-      r.fallback
-        ? `文件夹授权过期，这次存到了 ${r.where}`
-        : `会议纪要已保存：${r.where}`,
-      r.fallback
-    );
-    if (auto) {
-      // 已经存好，清空给下一场会用
-      lines = [];
-      byId.clear();
-      lastSummary = '';
-      await chrome.storage.local.remove('transcript');
-      renderAll();
-    }
+    setStatus(r.fallback ? `文件夹授权过期，这次存到了 ${r.where}` : `会议纪要已保存：${r.where}`, r.fallback);
+    // 已经存好，侧栏腾给下一场会用（记录还在本机）。这期间下一场已经开始的话，不动它
+    if (auto && m === meeting) showMeeting(newMeeting());
   } catch (e) {
     setStatus('保存会议纪要失败：' + e.message + '（字幕还在，可以点「导出」再试）', true);
   } finally {
-    exporting = false;
-    $('exportBtn').disabled = false;
+    exportingMeetings.delete(m);
+    $('exportBtn').disabled = exportingMeetings.size > 0;
   }
 }
 
 $('exportBtn').addEventListener('click', async () => {
   // 在点击里先把文件夹权限要好，生成完纪要后就能直接写
   if (settings.saveMode === 'folder') await ensureFolderPermission();
-  exportMinutes({ auto: false });
+  const older = (await store.unsaved()).filter((m) => m.id !== meeting.id && ![...exportingMeetings].some((x) => x.id === m.id));
+  if (!lines.length && !older.length) return setStatus('没有内容可导出', true);
+  if (older.length) {
+    const names = older.map((m) => `${new Date(m.startedAt).toLocaleString('zh-CN', { hour12: false })} ${m.title || 'Teams 会议'}`);
+    const also = confirm(`之前还有 ${older.length} 场会没存纪要，一起存吗？\n\n${names.join('\n')}\n\n选「取消」以后不再问。`);
+    for (const m of older) {
+      if (also) exportMinutes(m, { auto: false });
+      else store.save({ ...m, skipped: true });
+    }
+  }
+  if (lines.length) exportMinutes(meeting, { auto: false });
 });
 
 // 指定文件夹的写权限：浏览器重启或插件更新后会失效，必须用户点一下才能重新拿到。
@@ -884,15 +963,27 @@ document.addEventListener(
   true
 );
 
+// 这场会到此为止：之后的字幕算下一场
+function finishMeeting() {
+  const m = meeting;
+  if (m.ended || !m.lines.length) return;
+  m.ended = true;
+  m.lines.forEach((l) => endedIds.add(l.id));
+  if (m.lines.length < 3) m.skipped = true; // 误入、试麦，不值得出纪要
+  store.save(m);
+  if (settings.autoExport && !m.skipped) exportMinutes(m, { auto: true });
+}
+
 function onMeetingEnded() {
   if (!inCall) return;
   inCall = false;
   // 会开完了录音也停掉，存到纪要旁边
   if (recording) {
+    recMeeting ||= meeting;
     chrome.runtime.sendMessage({ type: 'rec-stop' }).catch(() => {});
     setRec(false);
   }
-  if (settings.autoExport && lines.length >= 3) exportMinutes({ auto: true });
+  finishMeeting();
 }
 
 chrome.tabs.onRemoved.addListener((tabId) => {
@@ -901,29 +992,50 @@ chrome.tabs.onRemoved.addListener((tabId) => {
 
 $('clearBtn').addEventListener('click', async () => {
   if (!confirm('清空本场的字幕、翻译和总结？（录音文件不受影响）')) return;
-  lines = [];
-  byId.clear();
-  lastSummary = '';
-  await chrome.storage.local.remove('transcript');
-  renderAll();
-  $('summaryOut').innerHTML = '';
-  $('replyOut').innerHTML = '';
+  lines.forEach((l) => endedIds.add(l.id));
+  const old = meeting;
+  old.deleted = true; // 正在生成的纪要存完后不要又写回来
+  const next = newMeeting();
+  next.title = old.ended ? '' : old.title;
+  showMeeting(next);
+  await store.remove(old.id);
 });
 
 // ---------- 消息 ----------
 // 录音和纪要存在同一个地方，文件名用同样的「日期_时间_会议名」开头
 async function saveRecording({ url, startedAt }) {
   const blob = await (await fetch(url)).blob();
-  if (!meetingTitle && teamsTabId != null) {
-    meetingTitle = cleanTitle((await chrome.tabs.get(teamsTabId).catch(() => null))?.title);
-  }
+  const m = recMeeting || meeting;
+  recMeeting = null;
+  await fillTitle(m);
+  return saveRecordingFile(blob, startedAt, m.title);
+}
+
+async function saveRecordingFile(blob, startedAt, title) {
   const d = new Date(startedAt || Date.now());
   const pad = (n) => String(n).padStart(2, '0');
   const stamp = `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())}_${pad(d.getHours())}${pad(d.getMinutes())}`;
-  const r = await saveText(`${stamp}_${safeName(meetingTitle) || 'Teams会议'}_录音.webm`, blob, settings);
+  const r = await saveText(`${stamp}_${safeName(title) || 'Teams会议'}_录音.webm`, blob, settings);
   refreshFolderBanner();
   setStatus(r.fallback ? `文件夹授权过期，录音存到了 ${r.where}` : `录音已保存：${r.where}`, r.fallback);
   return r.where;
+}
+
+// 浏览器崩了或被强退，没来得及存成文件的录音，下次打开侧栏时补存。
+// 锁还被录音页拿着的说明正在录或正在存，不碰。
+async function recoverRecordings() {
+  for (const id of await listRecordings()) {
+    await navigator.locks.request(lockName(id), { ifAvailable: true }, async (lock) => {
+      if (!lock) return;
+      const chunks = await readChunks(id);
+      if (chunks.length) {
+        const blob = new Blob(chunks.map((c) => c.blob), { type: 'audio/webm' });
+        const where = await saveRecordingFile(blob, id, '中断的录音');
+        setStatus(`上次没存完的录音补存好了：${where}`);
+      }
+      await removeRecording(id);
+    });
+  }
 }
 
 chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
@@ -941,7 +1053,8 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
   if (msg.type === 'call-state') {
     if (msg.inCall) {
       inCall = true;
-      if (msg.title) meetingTitle = cleanTitle(msg.title);
+      ensureOpenMeeting();
+      if (msg.title) meeting.title = cleanTitle(msg.title);
       loadBgFile(); // 每场会开始时重读，Obsidian 里刚改的也能用上
     } else {
       onMeetingEnded();
@@ -966,19 +1079,20 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
 // ---------- 启动 ----------
 (async () => {
   await loadSettings();
-  const { transcript } = await chrome.storage.local.get('transcript');
-  if (Array.isArray(transcript)) {
-    lines = transcript;
-    lines.forEach((l) => byId.set(l.id, l));
+  const last = await store.loadCurrent();
+  if (last && !(last.ended && (last.saved || last.skipped))) {
+    showMeeting(last);
+    restoredAt = Date.now();
+  } else {
+    showMeeting(meeting); // 新的一场也要登记成「当前」，中途重开侧栏才找得回来
   }
-  renderAll();
   refreshFolderBanner();
   const { me: savedMe } = await chrome.storage.local.get('me');
   me = { ...me, ...(savedMe || {}) };
   $('myNames').value = me.myNames;
   $('myStance').value = me.stance;
   $('autoReply').checked = me.autoReply;
-  lines.forEach((l) => (l.askChecked = true)); // 恢复出来的旧字幕不再触发
+  lines.forEach((l) => asks.skip(l)); // 恢复出来的旧字幕不再触发
   const { bgLocal: saved } = await chrome.storage.local.get('bgLocal');
   bgLocal = saved || '';
   $('bgText').value = bgLocal;
@@ -986,6 +1100,7 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
 
   const r = await chrome.runtime.sendMessage({ type: 'rec-status' }).catch(() => null);
   if (r?.recording) setRec(true, r.startedAt);
+  recoverRecordings().catch((e) => setStatus('上次中断的录音没能补存：' + e.message, true));
 
   if (!aiReady()) {
     setStatus('先点右上角「设置」选 AI 服务商、填 API Key');
@@ -999,5 +1114,9 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
     });
   } else if (aiReady()) {
     setStatus('打开 Teams 网页版会议后，这里会自动出现字幕');
+  }
+  if (settings.autoExport) {
+    const n = (await store.unsaved()).length;
+    if (n) setStatus(`有 ${n} 场会的纪要没存成，点「导出」补存`, true);
   }
 })();

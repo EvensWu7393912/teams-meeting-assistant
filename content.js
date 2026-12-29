@@ -20,6 +20,9 @@
   const HANGUP_SEL =
     '[data-tid="hangup-main-btn"], [data-tid="call-hangup"], #hangup-button, button[aria-label^="Leave"], button[aria-label^="离开"]';
   let inCall = false;
+  // 切换布局、断线重连时「离开」按钮会短暂消失，持续这么久没有才算散会
+  const END_AFTER = 8000;
+  let goneAt = 0;
 
   const ids = new WeakMap();
   const lastText = new Map();
@@ -57,9 +60,21 @@
       [...document.querySelectorAll('button')].some((b) =>
         /^(离开|挂断|Leave|Hang up)/i.test((b.getAttribute('aria-label') || b.textContent || '').trim())
       );
-    if (callNow !== inCall) {
-      inCall = callNow;
-      send({ type: 'call-state', inCall, title: document.title });
+    if (callNow) {
+      goneAt = 0;
+      if (!inCall) {
+        inCall = true;
+        send({ type: 'call-state', inCall, title: document.title });
+      }
+    } else if (inCall) {
+      if (!goneAt) {
+        goneAt = Date.now();
+        setTimeout(scan, END_AFTER + 100); // 页面之后可能不再变化，自己回来看一眼
+      } else if (Date.now() - goneAt >= END_AFTER) {
+        inCall = false;
+        goneAt = 0;
+        send({ type: 'call-state', inCall, title: document.title });
+      }
     }
     const status = texts.length > 0;
     if (status !== lastStatus) {

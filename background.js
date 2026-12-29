@@ -1,5 +1,7 @@
 // 后台：点图标开侧栏；管理录音用的 offscreen 文档；把录好的音频存到下载目录。
 
+import { downloadAndWait } from './downloads.js';
+
 chrome.sidePanel.setPanelBehavior({ openPanelOnActionClick: true }).catch(() => {});
 
 // 插件安装或更新后，已经打开的 Teams 页面里旧脚本会失效。
@@ -60,13 +62,21 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
 
   if (msg.type === 'rec-done') {
     // 先交给侧栏：它知道会议名和用户选的文件夹，和纪要存在一起。侧栏没开就存到下载目录。
+    // 确定写完才回 saved，录音页收到后才删掉暂存的录音。
     (async () => {
       let saved = false;
       try {
         const r = await chrome.runtime.sendMessage({ type: 'rec-save', url: msg.url, startedAt: msg.startedAt });
         saved = !!r?.saved;
       } catch {}
-      if (!saved) chrome.downloads.download({ url: msg.url, filename: msg.filename, saveAs: false });
+      if (!saved) {
+        try {
+          await downloadAndWait({ url: msg.url, filename: msg.filename, saveAs: false });
+          saved = true;
+        } catch {}
+      }
+      sendResponse({ saved });
     })();
+    return true;
   }
 });

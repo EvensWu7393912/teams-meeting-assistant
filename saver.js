@@ -4,6 +4,8 @@
 //   downloads —— 下载目录下的子文件夹（chrome.downloads，不用授权，最稳）
 // 指定文件夹的授权过期又没法弹窗时，自动退回下载目录，不丢文件。
 
+import { downloadAndWait } from './downloads.js';
+
 const DB = 'teams-assistant';
 const STORE = 'handles';
 
@@ -177,7 +179,10 @@ export async function saveText(fileName, data, settings) {
   }
   const sub = safeName(settings.downloadsSubdir) || 'Teams会议纪要';
   const url = URL.createObjectURL(blob);
-  await chrome.downloads.download({ url, filename: `${sub}/${fileName}`, conflictAction: 'uniquify', saveAs: false });
-  setTimeout(() => URL.revokeObjectURL(url), 120000);
+  try {
+    await downloadAndWait({ url, filename: `${sub}/${fileName}`, conflictAction: 'uniquify', saveAs: false });
+  } finally {
+    URL.revokeObjectURL(url);
+  }
   return { where: `下载/${sub}/${fileName}`, fallback: settings.saveMode === 'folder' };
 }

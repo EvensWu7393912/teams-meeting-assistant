@@ -1,7 +1,10 @@
 // 看不见的录音页：拿到标签页音频流，（可选）混上自己的麦克风，用 MediaRecorder 录成 webm。
+// 每 5 秒写一次硬盘，整场录音不放在内存里。
 
+import { createRecording, addChunk, readChunks, removeRecording, lockName } from './recstore.js';
+
+const SLICE_MS = 5000;
 let recorder = null;
-let chunks = [];
 let streams = [];
 let ctx = null;
 let startedAt = 0;
@@ -40,22 +43,41 @@ async function start(streamId, withMic) {
     }
   }
 
-  chunks = [];
+  const id = Date.now();
+  const writes = [];
+  const unwritten = new Map(); // 硬盘写不进去的（比如满了）留在内存，停止时一起存
+  let seq = 0;
+  let release;
+  navigator.locks.request(lockName(id), () => new Promise((r) => (release = r)));
+  await createRecording(id).catch(() => {});
+
   recorder = new MediaRecorder(dest.stream, { mimeType: 'audio/webm;codecs=opus' });
-  recorder.ondataavailable = (e) => e.data.size && chunks.push(e.data);
-  recorder.onstop = () => {
-    const blob = new Blob(chunks, { type: 'audio/webm' });
-    const url = URL.createObjectURL(blob);
-    chrome.runtime.sendMessage({ type: 'rec-done', url, startedAt, filename: fileName(new Date(startedAt)) });
-    setTimeout(() => URL.revokeObjectURL(url), 10 * 60000); // 大文件写盘要时间，晚点再释放
+  recorder.ondataavailable = (e) => {
+    if (!e.data.size) return;
+    const n = seq++;
+    writes.push(addChunk(id, n, e.data).catch(() => unwritten.set(n, e.data)));
+  };
+  recorder.onstop = async () => {
     cleanup();
     broadcast();
+    try {
+      await Promise.all(writes);
+      const parts = new Map(unwritten);
+      for (const c of await readChunks(id).catch(() => [])) parts.set(c.seq, c.blob);
+      const ordered = [...parts].sort((a, b) => a[0] - b[0]).map((x) => x[1]);
+      const url = URL.createObjectURL(new Blob(ordered, { type: 'audio/webm' }));
+      const r = await chrome.runtime.sendMessage({ type: 'rec-done', url, startedAt: id, filename: fileName(new Date(id)) });
+      URL.revokeObjectURL(url);
+      if (r?.saved) await removeRecording(id); // 没存成就留着，下次打开侧栏再补存
+    } finally {
+      release?.();
+    }
   };
   // 标签页关了或流断了也要收尾
   tabStream.getAudioTracks()[0]?.addEventListener('ended', () => stop());
 
-  recorder.start(1000);
-  startedAt = Date.now();
+  recorder.start(SLICE_MS);
+  startedAt = id;
   broadcast();
   return { ok: true, recording: true, startedAt, note: micNote };
 }

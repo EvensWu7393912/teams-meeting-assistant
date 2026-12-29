@@ -116,31 +116,43 @@ export async function callLLM(settings, opts) {
   return callOpenAICompatible({ ...opts, apiKey: settings.apiKey, model: settings.model, baseUrl });
 }
 
-async function callOpenAICompatible({ apiKey, model, baseUrl, system, prompt, maxTokens = 8000, onText, signal }) {
+// 长会一次能放进多少字幕（字）。放得下整场的三家给大一些，其余按 32k 上下文的模型算。
+export function transcriptLimit(settings) {
+  return ['anthropic', 'openai', 'gemini'].includes(settings.provider) ? 200000 : 12000;
+}
+
+// 各模型允许的输出长度不一样，试出来的上限记住，下次直接用
+const outputCaps = new Map();
+
+async function callOpenAICompatible({ apiKey, model, baseUrl, background, system, prompt, maxTokens = 8000, onText, signal }) {
   const headers = { 'content-type': 'application/json' };
   if (apiKey) headers.authorization = `Bearer ${apiKey}`;
   const body = {
     model,
     stream: true,
-    max_tokens: maxTokens,
     messages: [
-      { role: 'system', content: system },
+      // 不变的背景资料放最前面，自带前缀缓存的服务商能命中
+      { role: 'system', content: background ? `${background}\n\n${system}` : system },
       { role: 'user', content: prompt },
     ],
   };
 
-  let res = await fetch(`${baseUrl}/chat/completions`, { method: 'POST', headers, body: JSON.stringify(body), signal });
-  // 有些新模型不认 max_tokens，要求 max_completion_tokens；有些老接口反过来。不认就换个写法再试一次。
-  if (res.status === 400) {
+  const capKey = `${baseUrl} ${model}`;
+  const cap = outputCaps.get(capKey) || { field: 'max_tokens', max: Infinity };
+  let res;
+  for (let tries = 0; ; tries++) {
+    delete body.max_tokens;
+    delete body.max_completion_tokens;
+    body[cap.field] = Math.min(maxTokens, cap.max);
+    res = await fetch(`${baseUrl}/chat/completions`, { method: 'POST', headers, body: JSON.stringify(body), signal });
+    if (res.status !== 400) break;
     const errText = await res.text();
-    if (/max_tokens|max_completion_tokens/i.test(errText)) {
-      delete body.max_tokens;
-      body.max_completion_tokens = maxTokens;
-      res = await fetch(`${baseUrl}/chat/completions`, { method: 'POST', headers, body: JSON.stringify(body), signal });
-    } else {
-      throw new Error(`400 ${errorMessage(errText)}`);
-    }
+    // 有些新模型不认 max_tokens，要求 max_completion_tokens；有些模型的输出上限比较小，减半再试。
+    if (tries >= 5 || !/max_tokens|max_completion_tokens/i.test(errText)) throw new Error(`400 ${errorMessage(errText)}`);
+    if (cap.field === 'max_tokens' && /max_completion_tokens/i.test(errText)) cap.field = 'max_completion_tokens';
+    else cap.max = Math.floor(body[cap.field] / 2);
   }
+  if (res.ok) outputCaps.set(capKey, cap);
   if (!res.ok) throw new Error(friendlyError(res.status, errorMessage(await res.text())));
 
   const reader = res.body.getReader();
